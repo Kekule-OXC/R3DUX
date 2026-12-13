@@ -5,6 +5,8 @@
 --
 -- Revision 1.0 - File Created - Aaron "Kekule" Van Tassle
 -- Revision 1.1 - Recovered lost file from NAS, should be more complete
+-- Revision 1.5 - Recovery boot/handover rewrite, Xbox 1.6 bus quiet while disabled,
+--                registered F50x IO decode (fit), COUNT underflow guards (was "draft 7")
 --
 -- Additional Comments:
 -- R3DUX is free software: you can redistribute it and/or modify
@@ -66,10 +68,30 @@
 --**0xF501 READ/WRITE:**
 --X3 Control
 --0-3 hardware bank selection
---4 - unused?
+--4 - unknown
 --5 - unknown (set when chip disabled (one is prob LPC FSM reset while other controls d0
 --6 - unknown - set when chip is disabled
---7 - backup CE# for flashing the backup
+--7 - backup CE# for flashing the backup. Selects the backup chip while set.
+--    If still set at the next LPC reset (0x8F + reboot) it is consumed and that
+--    one boot comes from the backup bios.
+--
+--**RECOVERY BOOT**
+--A recovery boot (eject+power at power on, or 0x8F + reboot) reads the backup chip
+--until the first flash memory write, which is a bios starting to ID/flash a chip.
+--That write and everything after it go to the main flash, with the normal bank
+--decode (switches, or the software bank when F502 bit 7 is set), as on a real X3:
+--a 1MB or smaller image lands in the bank the switches select. To flash a full 2MB
+--image the bios selects the whole chip with F502 = 0x8E first (FlashBIOS 3.5 and the
+--X3 BIOS do; FlashBIOS 3.0.3 and XBlast don't, so they can't flash 2MB from recovery).
+--The next warm reboot boots the main flash again.
+--Eject+power only counts once per power on.
+--Writing 0xF502 with bit 7 set (software bank select, PrometheOS/PrometheOS Tools,
+--FlashBIOS 3.5 0x8E) also hands over to the main flash (Tools reads before it writes).
+--A recovery boot clears F502 bit 7, so a soft bank left behind by PrometheOS does not
+--redirect a recovery flash: without an F502 write it goes to the switch bank.
+--v1.5: the draft 2-6 MAIN_FLAT flat map (bank decode off after the handover) is
+--removed. It made every 1MB-or-smaller recovery flash land at 0x000000 whatever the
+--switches said; it was only a workaround for FlashBIOS not writing F502 = 0x8E.
 
 --0xF502 X3 Status Flags (READ/WRITE)**
 --0-3 software bank selection
@@ -220,6 +242,7 @@ ARCHITECTURE Behavioral OF R3DUX IS
  
  
 	SIGNAL READBUFFER : STD_LOGIC_VECTOR (7 DOWNTO 0);
+	SIGNAL IO_F50X : STD_LOGIC := '0'; --LPC_ADDRESS(15 DOWNTO 4) = F50, registered so the IO decode needs 5 inputs not 16 (fit)
 	
 	
 
@@ -228,9 +251,13 @@ ARCHITECTURE Behavioral OF R3DUX IS
 	SIGNAL CHIP_DISABLE : STD_LOGIC :='0';
 	SIGNAL D0LEVEL: STD_LOGIC := '0';
 	SIGNAL BACKUP_ENABLE : STD_LOGIC := '0';
-	SIGNAL SWITCH_TO_MAIN: STD_LOGIC := '0';
+	SIGNAL BTN_RECOVERY : STD_LOGIC := '0'; --eject+power latch, only cleared by power off
+	SIGNAL BTN_USED : STD_LOGIC := '0'; --the button recovery boot has been taken
+	SIGNAL BOOT_BACKUP : STD_LOGIC := '0'; --this boot runs from the backup until the first flash write
+	SIGNAL AFTER_RESET : STD_LOGIC := '0'; --first LPC clock after reset
 	SIGNAL SOFTBANK_CONTROL :STD_LOGIC :='0';
 	SIGNAL HARD_CHIP_DISABLE : STD_LOGIC := '0';
+	SIGNAL MEM_QUIET : STD_LOGIC := '0'; --memory cycle while disabled: stay off LAD and the flash, only follow it
 
 	--for PWM
 	SIGNAL reset : STD_LOGIC :='0';
@@ -264,12 +291,18 @@ PW : entity work.pwm port map(LPC_CLK,reset, REG_LCD_BL, BACKLIGHT_TARGET);
 
 	FLASH_PROTECT <=  PROTECT_SWITCH;
 
-	BACKUP_ENABLE <= ((NOT EJECT_BTN AND NOT PWR_BTN ) OR REG_X3_CONTROL_WRITE(7)) WHEN
-		BACKUP_ENABLE = '0'; --pwr and eject are held high unless pressed or you are flashing the backup bios
+	--pwr and eject are held high unless pressed
+	BTN_RECOVERY <= (NOT EJECT_BTN AND NOT PWR_BTN) WHEN BTN_RECOVERY = '0';
 
-	HARD_CHIP_DISABLE <= PWR_PRESSED AND NOT PWR_BTN WHEN 
-		HARD_CHIP_DISABLE = '0' AND 
-		BACKUP_ENABLE = '0';
+	--bit 7 selects the backup directly so writing 0x0F releases it
+	BACKUP_ENABLE <= BOOT_BACKUP OR REG_X3_CONTROL_WRITE(7);
+
+	--BTN_RECOVERY is set before reset ends, BACKUP_ENABLE only on the first clock
+	--after it, so eject+power alone blocks the power button chip disable
+	HARD_CHIP_DISABLE <= PWR_PRESSED AND NOT PWR_BTN WHEN
+		HARD_CHIP_DISABLE = '0' AND
+		BACKUP_ENABLE = '0' AND
+		BTN_RECOVERY = '0';
 		
 
 
@@ -278,15 +311,17 @@ PW : entity work.pwm port map(LPC_CLK,reset, REG_LCD_BL, BACKLIGHT_TARGET);
 	--	NOT HAS_BOOTED;
 
 	--enable the correct flash chip
-	FLASH_CE_BACKUP <= '0' WHEN BACKUP_ENABLE = '1' AND SWITCH_TO_MAIN = '0' ELSE '1'; -- CE is active low
-	FLASH_CE_MAIN <= '0' WHEN BACKUP_ENABLE = '0' OR SWITCH_TO_MAIN = '1' ELSE '1'; --CE is active low
+	FLASH_CE_BACKUP <= '0' WHEN BACKUP_ENABLE = '1' ELSE '1'; -- CE is active low
+	FLASH_CE_MAIN <= '0' WHEN BACKUP_ENABLE = '0' ELSE '1'; --CE is active low
 	
 
 	FLASH_ADDRESS <= LPC_ADDRESS;
  
 	--LAD lines can be either input or output
 	--The output values depend on variable states of the LPC transaction!
-	LPC_LAD <= "0000" WHEN LPC_CURRENT_STATE = SYNC_COMPLETE ELSE
+	--While disabled on a 1.6 the onboard LPC ROM answers memory cycles, so the X3 must not drive LAD.
+	LPC_LAD <= "ZZZZ" WHEN MEM_QUIET = '1' ELSE
+	           "0000" WHEN LPC_CURRENT_STATE = SYNC_COMPLETE ELSE
 	           "0101" WHEN LPC_CURRENT_STATE = SYNC ELSE
 	           "1111" WHEN LPC_CURRENT_STATE = TAR2 ELSE
 	           "1111" WHEN LPC_CURRENT_STATE = TAR_EXIT ELSE
@@ -298,7 +333,7 @@ PW : entity work.pwm port map(LPC_CLK,reset, REG_LCD_BL, BACKLIGHT_TARGET);
  
 	--WE, and OE (Write Enable and Output Enable for Flash Memory Write and Reads respectively) are active low signals,
 	
-	FLASH_WE <= '0' WHEN CYCLE_TYPE = MEM_WRITE AND
+	FLASH_WE <= '0' WHEN CYCLE_TYPE = MEM_WRITE AND MEM_QUIET = '0' AND
 		FLASH_PROTECT = '1' AND --its the button is disbaled when HIGH
 	        (LPC_CURRENT_STATE = TAR1 OR
 	        LPC_CURRENT_STATE = TAR2 OR
@@ -307,7 +342,7 @@ PW : entity work.pwm port map(LPC_CLK,reset, REG_LCD_BL, BACKLIGHT_TARGET);
 
 	--Output Enable for Flash Memory Read (Active low)
 	--Output Enable must be pulled low for 50ns before data is valid for reading
-	FLASH_OE <= '0' WHEN CYCLE_TYPE = MEM_READ AND
+	FLASH_OE <= '0' WHEN CYCLE_TYPE = MEM_READ AND MEM_QUIET = '0' AND
 	            (LPC_CURRENT_STATE = TAR1 OR
 	            LPC_CURRENT_STATE = TAR2 OR
 	            LPC_CURRENT_STATE = SYNC OR
@@ -340,9 +375,9 @@ PW : entity work.pwm port map(LPC_CLK,reset, REG_LCD_BL, BACKLIGHT_TARGET);
 		--LCD_DATA_BYTE <= "00000000";
 		--LPC_ADDRESS <= (others => '0');
 		HAS_BOOTED <= '0';
-		
-		
-				
+		AFTER_RESET <= '1';
+
+
 
 		D0LEVEL <=CHIP_DISABLE;
 		LPC_CURRENT_STATE <= WAIT_START;
@@ -351,8 +386,21 @@ PW : entity work.pwm port map(LPC_CLK,reset, REG_LCD_BL, BACKLIGHT_TARGET);
 	ELSIF (rising_edge(LPC_CLK)) THEN
 
 		PWR_PRESSED <= NOT PWR_BTN;--1 cycle button debounce for chip disable
-		
- 
+
+		--decide once per boot which chip it starts from, the flash is not read this early
+		IF AFTER_RESET = '1' THEN
+			AFTER_RESET <= '0';
+			BOOT_BACKUP <= (BTN_RECOVERY AND NOT BTN_USED) OR REG_X3_CONTROL_WRITE(7);
+			IF BTN_RECOVERY = '1' THEN
+				BTN_USED <= '1';
+			END IF;
+			--recovery boot: drop a stale software bank select
+			IF (BTN_RECOVERY = '1' AND BTN_USED = '0') OR REG_X3_CONTROL_WRITE(7) = '1' THEN
+				REG_X3_STATUS_WRITE(7) <= '0';
+			END IF;
+			REG_X3_CONTROL_WRITE(7) <= '0';
+		END IF;
+
 		CASE LPC_CURRENT_STATE IS
  
 			WHEN WAIT_START => 
@@ -363,6 +411,8 @@ PW : entity work.pwm port map(LPC_CLK,reset, REG_LCD_BL, BACKLIGHT_TARGET);
 				END IF;
  
 			WHEN CYCTYPE_DIR => --determine transaction type
+				--IO cycles are always answered, memory cycles only while enabled
+				MEM_QUIET <= CHIP_DISABLE AND LPC_LAD(2);
 				IF LPC_LAD(3 DOWNTO 1) = "000" THEN
 					CYCLE_TYPE <= IO_READ;
 					COUNT <= 3;
@@ -379,6 +429,11 @@ PW : entity work.pwm port map(LPC_CLK,reset, REG_LCD_BL, BACKLIGHT_TARGET);
 				ELSIF LPC_LAD(3 DOWNTO 1) = "011" THEN
 					CYCLE_TYPE <= MEM_WRITE;
 					COUNT <= 7;
+					--first flash write of a recovery boot: hand over to the main flash.
+					--Done here so CE changes before WE goes low.
+					IF REG_X3_CONTROL_WRITE(7) = '0' AND BOOT_BACKUP = '1' THEN
+						BOOT_BACKUP <= '0';
+					END IF;
 					LPC_ADDRESS <= (OTHERS => '0'); -- Clear address to prevent stale data
 					LPC_CURRENT_STATE <= ADDRESS;
 				ELSE
@@ -402,8 +457,9 @@ PW : entity work.pwm port map(LPC_CLK,reset, REG_LCD_BL, BACKLIGHT_TARGET);
 				ELSIF COUNT = 4 THEN
 					LPC_ADDRESS(19 DOWNTO 16) <= LPC_LAD;
 
-					-- Apply bank selection (already latched at COUNT=7)
-					IF (CYCLE_TYPE = MEM_READ OR CYCLE_TYPE = MEM_WRITE) THEN 
+					-- Apply bank selection (already latched at COUNT=7), always (v1.5: also
+					-- after a recovery handover, as on a real X3)
+					IF (CYCLE_TYPE = MEM_READ OR CYCLE_TYPE = MEM_WRITE) THEN
 		
 						CASE BANK_SELECT(3 DOWNTO 0) IS --THESE ARE BACKWARDS FROM THE SWITCH APPEARANCE	
 							---256k Banks
@@ -454,31 +510,39 @@ PW : entity work.pwm port map(LPC_CLK,reset, REG_LCD_BL, BACKLIGHT_TARGET);
  
 				ELSIF COUNT = 0 THEN
 					LPC_ADDRESS(3 DOWNTO 0) <= LPC_LAD;
+					--bits 15-4 are all latched by now, decode the F500-F507 IO block once
+					IF LPC_ADDRESS(15 DOWNTO 4) = x"F50" THEN
+						IO_F50X <= '1';
+					ELSE
+						IO_F50X <= '0';
+					END IF;
 					IF CYCLE_TYPE = IO_READ OR CYCLE_TYPE = MEM_READ THEN
 						LPC_CURRENT_STATE <= TAR1;
 					ELSIF CYCLE_TYPE = IO_WRITE OR CYCLE_TYPE = MEM_WRITE THEN
 						LPC_CURRENT_STATE <= WRITE_DATA0;
 					END IF;
 				END IF;
-				COUNT <= COUNT - 1; 
- 
+				IF COUNT /= 0 THEN --COUNT is 0 to 7, the value after 0 is never used
+					COUNT <= COUNT - 1;
+				END IF;
+
 				--WRITE DATA
 			WHEN WRITE_DATA0 => 
 				IF CYCLE_TYPE = MEM_WRITE THEN
 					DQ(3 DOWNTO 0) <= LPC_LAD;
-				ELSIF	CYCLE_TYPE = IO_WRITE AND LPC_ADDRESS(15 DOWNTO 0) = X3_CONTROL_ADDR THEN
+				ELSIF	CYCLE_TYPE = IO_WRITE AND (IO_F50X = '1' AND LPC_ADDRESS(3 DOWNTO 0) = X3_CONTROL_ADDR(3 DOWNTO 0)) THEN
 					REG_X3_CONTROL_WRITE(3 DOWNTO 0) <= LPC_LAD;
-				ELSIF CYCLE_TYPE = IO_WRITE AND LPC_ADDRESS(15 DOWNTO 0) = X3_STATUS_ADDR THEN
+				ELSIF CYCLE_TYPE = IO_WRITE AND (IO_F50X = '1' AND LPC_ADDRESS(3 DOWNTO 0) = X3_STATUS_ADDR(3 DOWNTO 0)) THEN
 				 	REG_X3_STATUS_WRITE(3 DOWNTO 0) <= LPC_LAD;
-				ELSIF CYCLE_TYPE = IO_WRITE AND LPC_ADDRESS(15 DOWNTO 0) = LCD_BL_ADDR THEN
+				ELSIF CYCLE_TYPE = IO_WRITE AND (IO_F50X = '1' AND LPC_ADDRESS(3 DOWNTO 0) = LCD_BL_ADDR(3 DOWNTO 0)) THEN
 				   	REG_LCD_BL(3 DOWNTO 0) <= LPC_LAD;
-				ELSIF CYCLE_TYPE = IO_WRITE AND LPC_ADDRESS(15 DOWNTO 0) = LCD_O_DAT_ADDR THEN
+				ELSIF CYCLE_TYPE = IO_WRITE AND (IO_F50X = '1' AND LPC_ADDRESS(3 DOWNTO 0) = LCD_O_DAT_ADDR(3 DOWNTO 0)) THEN
 					REG_LCD_O_DATA(3 DOWNTO 0) <= LPC_LAD;
-				ELSIF CYCLE_TYPE = IO_WRITE AND LPC_ADDRESS(15 DOWNTO 0) = LCD_O_CMD_ADDR THEN
+				ELSIF CYCLE_TYPE = IO_WRITE AND (IO_F50X = '1' AND LPC_ADDRESS(3 DOWNTO 0) = LCD_O_CMD_ADDR(3 DOWNTO 0)) THEN
 					REG_LCD_O_CMD(3 DOWNTO 0) <= LPC_LAD;
-				ELSIF CYCLE_TYPE = IO_WRITE AND LPC_ADDRESS(15 DOWNTO 0) = LCD_O_DIR_DAT_ADDR THEN
+				ELSIF CYCLE_TYPE = IO_WRITE AND (IO_F50X = '1' AND LPC_ADDRESS(3 DOWNTO 0) = LCD_O_DIR_DAT_ADDR(3 DOWNTO 0)) THEN
 					REG_LCD_O_DIR_DAT(3 DOWNTO 0) <= LPC_LAD;
-				ELSIF CYCLE_TYPE = IO_WRITE AND LPC_ADDRESS(15 DOWNTO 0) = LCD_O_DIR_CMD_ADDR THEN
+				ELSIF CYCLE_TYPE = IO_WRITE AND (IO_F50X = '1' AND LPC_ADDRESS(3 DOWNTO 0) = LCD_O_DIR_CMD_ADDR(3 DOWNTO 0)) THEN
 					REG_LCD_O_DIR_CMD(3 DOWNTO 0) <= LPC_LAD;
 				END IF;
 				LPC_CURRENT_STATE <= WRITE_DATA1;
@@ -486,19 +550,24 @@ PW : entity work.pwm port map(LPC_CLK,reset, REG_LCD_BL, BACKLIGHT_TARGET);
 			WHEN WRITE_DATA1 => 
 				IF CYCLE_TYPE = MEM_WRITE THEN 
 					DQ(7 DOWNTO 4) <= LPC_LAD;
-				ELSIF CYCLE_TYPE = IO_WRITE AND LPC_ADDRESS(15 DOWNTO 0) = X3_CONTROL_ADDR THEN
+				ELSIF CYCLE_TYPE = IO_WRITE AND (IO_F50X = '1' AND LPC_ADDRESS(3 DOWNTO 0) = X3_CONTROL_ADDR(3 DOWNTO 0)) THEN
 					REG_X3_CONTROL_WRITE(7 DOWNTO 4) <= LPC_LAD;
-				ELSIF CYCLE_TYPE = IO_WRITE AND LPC_ADDRESS(15 DOWNTO 0) = X3_STATUS_ADDR THEN
+				ELSIF CYCLE_TYPE = IO_WRITE AND (IO_F50X = '1' AND LPC_ADDRESS(3 DOWNTO 0) = X3_STATUS_ADDR(3 DOWNTO 0)) THEN
 					REG_X3_STATUS_WRITE(7 DOWNTO 4) <= LPC_LAD;
-				ELSIF CYCLE_TYPE = IO_WRITE AND LPC_ADDRESS(15 DOWNTO 0) = LCD_BL_ADDR THEN
+					--software bank select during a recovery boot (PrometheOS Tools): hand over
+					--to the main flash, reads included, Tools reads before it writes
+					IF LPC_LAD(3) = '1' AND REG_X3_CONTROL_WRITE(7) = '0' AND BOOT_BACKUP = '1' THEN
+						BOOT_BACKUP <= '0';
+					END IF;
+				ELSIF CYCLE_TYPE = IO_WRITE AND (IO_F50X = '1' AND LPC_ADDRESS(3 DOWNTO 0) = LCD_BL_ADDR(3 DOWNTO 0)) THEN
 					REG_LCD_BL(7 DOWNTO 4) <= LPC_LAD;
-				ELSIF CYCLE_TYPE = IO_WRITE AND LPC_ADDRESS(15 DOWNTO 0) = LCD_O_DAT_ADDR THEN
+				ELSIF CYCLE_TYPE = IO_WRITE AND (IO_F50X = '1' AND LPC_ADDRESS(3 DOWNTO 0) = LCD_O_DAT_ADDR(3 DOWNTO 0)) THEN
 					REG_LCD_O_DATA(7 DOWNTO 4) <= LPC_LAD;
-				ELSIF CYCLE_TYPE = IO_WRITE AND LPC_ADDRESS(15 DOWNTO 0) = LCD_O_CMD_ADDR THEN
+				ELSIF CYCLE_TYPE = IO_WRITE AND (IO_F50X = '1' AND LPC_ADDRESS(3 DOWNTO 0) = LCD_O_CMD_ADDR(3 DOWNTO 0)) THEN
 					REG_LCD_O_CMD(7 DOWNTO 4) <= LPC_LAD;
-				ELSIF CYCLE_TYPE = IO_WRITE AND LPC_ADDRESS(15 DOWNTO 0) = LCD_O_DIR_DAT_ADDR THEN
+				ELSIF CYCLE_TYPE = IO_WRITE AND (IO_F50X = '1' AND LPC_ADDRESS(3 DOWNTO 0) = LCD_O_DIR_DAT_ADDR(3 DOWNTO 0)) THEN
 					REG_LCD_O_DIR_DAT(7 DOWNTO 4) <= LPC_LAD;
-				ELSIF CYCLE_TYPE = IO_WRITE AND LPC_ADDRESS(15 DOWNTO 0) = LCD_O_DIR_CMD_ADDR THEN
+				ELSIF CYCLE_TYPE = IO_WRITE AND (IO_F50X = '1' AND LPC_ADDRESS(3 DOWNTO 0) = LCD_O_DIR_CMD_ADDR(3 DOWNTO 0)) THEN
 					REG_LCD_O_DIR_CMD(7 DOWNTO 4) <= LPC_LAD;
 				
 				END IF;
@@ -522,29 +591,35 @@ PW : entity work.pwm port map(LPC_CLK,reset, REG_LCD_BL, BACKLIGHT_TARGET);
 				END IF;
 			--	COUNT <=6;
 
-			WHEN SYNC => 
-				COUNT <= COUNT - 1;--always does COUNT+1 sync cycles
+			WHEN SYNC =>
+				IF MEM_QUIET = '1' THEN
+					--follow the onboard ROM's sync so the next START is not missed.
+					--Ready (0000) was its sync complete clock, wait syncs keep waiting,
+					--anything else means nobody answered and the host aborts.
+					IF LPC_LAD = "0000" THEN
+						IF CYCLE_TYPE = MEM_READ THEN
+							LPC_CURRENT_STATE <= READ_DATA0;
+						ELSE
+							LPC_CURRENT_STATE <= TAR_EXIT;
+						END IF;
+					ELSIF LPC_LAD /= "0101" AND LPC_LAD /= "0110" THEN
+						LPC_CURRENT_STATE <= WAIT_START;
+					END IF;
+				ELSE
+				IF COUNT /= 0 THEN --always does COUNT+1 sync cycles
+					COUNT <= COUNT - 1;
+				END IF;
 				--Buffer IO reads during syncing. Helps output timings
 				IF COUNT = 1 THEN
 					IF CYCLE_TYPE = MEM_READ THEN
-						IF BACKUP_ENABLE = '1' THEN
-							-- SPOOF the ID of the backup chip
-							IF LPC_ADDRESS = x"F0100" THEN
-								READBUFFER <= x"1C";
-							ELSIF LPC_ADDRESS = x"F0101" THEN
-								READBUFFER <= x"92";
-							ELSE READBUFFER <= FLASH_DQ;
-							END IF;
-						ELSE 
-							READBUFFER <= FLASH_DQ;
-						END IF;
-
+											READBUFFER <= FLASH_DQ;
+			
 					ELSIF CYCLE_TYPE = IO_READ THEN
-						IF LPC_ADDRESS(15 DOWNTO 0) = X3_VERSION_ADDR THEN
+						IF (IO_F50X = '1' AND LPC_ADDRESS(3 DOWNTO 0) = X3_VERSION_ADDR(3 DOWNTO 0)) THEN
 							READBUFFER <= REG_X3_VERSION;
-						ELSIF LPC_ADDRESS(15 DOWNTO 0) = X3_CONTROL_ADDR THEN
+						ELSIF (IO_F50X = '1' AND LPC_ADDRESS(3 DOWNTO 0) = X3_CONTROL_ADDR(3 DOWNTO 0)) THEN
 							READBUFFER <= REG_X3_CONTROL_WRITE;
-						ELSIF LPC_ADDRESS(15 DOWNTO 0) = X3_STATUS_ADDR THEN
+						ELSIF (IO_F50X = '1' AND LPC_ADDRESS(3 DOWNTO 0) = X3_STATUS_ADDR(3 DOWNTO 0)) THEN
 							READBUFFER <= REG_X3_STATUS_WRITE; 
 						ELSE
 							READBUFFER <= "11111111";-- if I dont return something evox wont boot
@@ -552,6 +627,7 @@ PW : entity work.pwm port map(LPC_CLK,reset, REG_LCD_BL, BACKLIGHT_TARGET);
 					END IF;
 				ELSIF COUNT = 0 THEN
 					LPC_CURRENT_STATE <= SYNC_COMPLETE;
+				END IF;
 				END IF;
 
 			WHEN SYNC_COMPLETE => 
@@ -564,15 +640,8 @@ PW : entity work.pwm port map(LPC_CLK,reset, REG_LCD_BL, BACKLIGHT_TARGET);
  
 				--TURN BUS AROUND (PERIPHERAL TO HOST)
  
-			WHEN TAR_EXIT => 
-							
-				-- have to switch back to the main flash if booting off of backup
-				IF LPC_ADDRESS (17 DOWNTO 0) = x"22fAF" THEN
-					--backup enabled but not flashing backup from x3cl
-					IF BACKUP_ENABLE = '1' AND REG_X3_CONTROL_WRITE(7) = '0' THEN
-						SWITCH_TO_MAIN <='1';
-					END IF;
-				END IF;
+			WHEN TAR_EXIT =>
+
 				CYCLE_TYPE <= IO_READ;
 				LPC_CURRENT_STATE <= WAIT_START;
 			--	HAS_BOOTED <= '1';

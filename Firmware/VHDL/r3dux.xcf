@@ -18,9 +18,9 @@
 				<BScanLen>1</BScanLen>
 				<BScanVal>0</BScanVal>
 			</Bypass>
-			<File>r3dux.jed</File>
-			<FileTime>12/02/25 11:01:46</FileTime>
-			<JedecChecksum>0x22CA</JedecChecksum>
+			<File>C:\Users\arman\Desktop\VHDL-draft7\r3dux.jed</File>
+			<FileTime>12/09/26 16:22:19</FileTime>
+			<JedecChecksum>0x291A</JedecChecksum>
 			<Operation>Erase,Program,Verify</Operation>
 			<Option>
 				<SVFVendor>JTAG STANDARD</SVFVendor>

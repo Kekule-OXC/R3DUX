@@ -4,9 +4,9 @@ A modified version of the R3DUX X3 CPLD replacement firmware (Lattice LC4256V-75
 based on EQ's upstream VHDL in `R3DUX/Firmware/VHDL` (last upstream VHDL commit
 `540b051`, "fixed no switch bank size", 2025-12-04).
 
-Version 1.5 (developed as "draft 7") rewrites how the X3 boots from and hands over between the backup and main
-flash chips, stays off the LPC bus on an Xbox 1.6 while the chip is disabled, and
-fixes a design that no longer fit the CPLD. A GHDL testbench covers all of it.
+Version 1.5 rewrites how the X3 boots from and hands over between the backup and main flash chips, stays off the LPC bus on an Xbox 1.6 while the chip is disabled. 
+
+The original and main reason behind this speciifc VHDL update is to allow any BIOS to boot from Recovery chip, and function just like a genuine X3. Essentially, to boot from the Recovery flash and to flip back to the Main flash while in something like Flashbios. Please also checkout my Flashbios 3.5 release. 
 
 ## Files
 
@@ -15,8 +15,6 @@ fixes a design that no longer fit the CPLD. A GHDL testbench covers all of it.
 | `r3dux.vhd` | Top level (changed) |
 | `pwm.vhd` | LCD backlight PWM (same as upstream) |
 | `r3dux.lci` / `r3dux.lct` | Pin and fitter constraints (same as upstream, same pinout) |
-| `tb_r3dux.vhd` | Testbench (new) |
-| `run_sim.sh` | Runs the testbench in every board/boot mode with GHDL (new) |
 | `r3dux.jed` | Fuse file built from the current `r3dux.vhd` |
 
 ## What changed vs upstream
@@ -36,61 +34,69 @@ fixes a design that no longer fit the CPLD. A GHDL testbench covers all of it.
 
 **v1.5 behaviour**
 
-- The boot chip is decided **once per boot**, on the first LPC clock after reset
-  (`AFTER_RESET`). That boot runs from the backup (`BOOT_BACKUP`) if either:
-  - eject+power was held at power on (`BTN_RECOVERY`), and that hasn't been used yet
-    this power cycle (`BTN_USED`); or
-  - F501 bit 7 was still set at reset (`0x8F` + reboot).
-- F501 bit 7 is **consumed** at reset, so `0x8F` + reboot gives exactly one backup boot.
-  While the console is running, bit 7 still selects the backup chip directly, and
-  writing `0x0F` releases it straight away.
-- **Handover to main** happens on either of these:
-  - the first flash memory write. It is switched in `CYCTYPE_DIR`, so CE changes
-    before WE goes low, and that write already goes to main.
-  - an F502 write with bit 7 set (software bank select: PrometheOS / PrometheOS Tools,
-    FlashBIOS 3.5 `0x8E`). This covers Tools, which reads before it writes.
-- After the handover the normal bank decode applies (switches, or the F502 soft bank),
-  as on a real X3. A 1MB-or-smaller image lands in the bank the switches select.
-  A full 2MB flash from recovery needs the BIOS to write F502 = `0x8E` first.
-  FlashBIOS 3.5 and the X3 BIOS do this; FlashBIOS 3.0.3 and XBlast don't.
-- A recovery boot clears F502 bit 7, so a soft bank left behind by PrometheOS
-  doesn't redirect a recovery flash.
-- The next warm reboot boots the main flash again.
-- The `0x22FAF` handover, `SWITCH_TO_MAIN` and the backup ID spoof are removed.
-- The earlier drafts' (2–6) `MAIN_FLAT` flat map (bank decode off after the handover) is removed.
-  It sent every 1MB-or-smaller recovery flash to `0x000000` whatever the switches said.
-- `HARD_CHIP_DISABLE` (the power-button chip disable) is now also blocked by `BTN_RECOVERY`.
-  `BACKUP_ENABLE` is only set on the first clock after reset, so without this,
-  releasing eject+power could trip the chip disable.
-- Side effect: the red LED now goes out at the handover instead of staying on until power off.
+The X3 boots the backup (recovery) chip only when asked. It switches to the main chip
+as soon as the recovery BIOS starts flashing, and the next reboot is normal again.
+
+- **Getting a backup boot.** The chip is chosen once, as the Xbox comes out of reset.
+  It boots the backup if either:
+  - eject+power was held at power on. This works once per power on: switch the Xbox
+    off and on again to repeat it.
+  - software wrote `0x8F` to F501 and rebooted (e.g. PrometheOS "launch recovery").
+    The request is used up by that one reboot.
+- **Switching back to main.** During a backup boot it reads the backup until either:
+  - the BIOS writes to flash. That first write (the chip ID command) already goes to main.
+  - the BIOS writes F502 with bit 7 set (software bank select: PrometheOS Tools, or
+    FlashBIOS 3.5 with `0x8E`). Tools reads main before it writes, so this covers it.
+
+  After that it stays on main for the rest of the boot, and the next warm reboot boots main.
+- **Where a recovery flash lands.** The normal bank rules apply, as on a real X3:
+  - An image of 1MB or less goes to the bank the switches select.
+  - A full 2MB image needs F502 = `0x8E` first to select the whole chip. FlashBIOS 3.5
+    and the X3 BIOS do this; FlashBIOS 3.0.3 and XBlast don't.
+  - A recovery boot clears any software bank PrometheOS left selected (F502 bit 7), so
+    it can't redirect the flash.
+- **Flashing the backup chip from a dashboard.** F501 bit 7 also switches chips directly
+  while running: `0x8F` selects the backup and `0x0F` returns to main, with no reboot needed.
+- **Removed:** the `0x22FAF` handover, `SWITCH_TO_MAIN` and the backup ID spoof.
+- **Power button disable:** holding power at boot disables the X3. That is now ignored when
+  eject+power is held, so a recovery boot can't switch the X3 off by mistake.
+- **Red LED:** lit while the backup chip is selected, so it now goes out at the switch to main.
+
+Examples:
+
+| Situation | What happens |
+|---|---|
+| Bricked main, eject+power | Recovery boots → FlashBIOS's first write switches to main → the image goes to the switch bank → reboot boots main |
+| PrometheOS "launch recovery" (`0x8F` + reboot) | One recovery boot, then as above. The next reboot is normal |
+| Flash the backup from the dashboard | `0x8F` → flash the backup → `0x0F` → back on main, no reboot |
 
 ### 2. Chip disabled on an Xbox 1.6 (`MEM_QUIET`, new)
 
-On an Xbox 1.6 the onboard LPC ROM shares the bus. Upstream kept answering memory cycles
-while disabled (F501 bit 5, or power held at boot), so the X3 and the onboard ROM both
-drove LAD. In simulation that gave 27 clocks of bus contention and garbage reads.
+**What "disabled" means.** The X3 can be switched off so the Xbox boots its own onboard
+BIOS. That happens when power is held at boot, or when software sets F501 bit 5
+(e.g. `0x2F` + reboot). The X3 then releases D0. On an Xbox 1.6, D0 is wired to the
+onboard BIOS chip's LFRAME#, so releasing it lets the onboard BIOS answer on the LPC bus again.
 
-v1.5 latches `MEM_QUIET` at `CYCTYPE_DIR` for memory cycles while `CHIP_DISABLE` is set. Then:
+**The problem upstream.** On a 1.6 the onboard BIOS and the X3 share the same LPC bus.
+Upstream released D0 but still answered every BIOS read itself. Both chips then drove the bus
+at the same time, so the Xbox read garbage. In simulation this was 27 clocks of
+two chips driving at once.
 
-- LAD stays tri-stated, and flash OE/WE stay inactive.
-- In SYNC the state machine follows the onboard ROM's sync (`0000` ready, `0101`/`0110`
-  wait, anything else = abort), so it doesn't miss the next START.
-- IO cycles (F500–F507) are still answered.
+**v1.5 behaviour.** While disabled, the X3 stays silent for BIOS (memory) reads and writes:
 
-Xbox 1.0–1.5 behaviour is unchanged (nothing else answers memory cycles there).
+- It doesn't drive the LPC data lines, and it doesn't touch its own flash chips.
+- It still watches each cycle and follows the onboard BIOS's replies, so it knows when the
+  cycle ends and doesn't miss the start of the next one.
+- It still answers its own IO registers (F500–F507), so X3 tools and the LCD keep working.
+  A software disable can also be undone by clearing F501 bit 5. A power-held disable lasts
+  until power off.
 
-### 3. Fit fix (`IO_F50X`, new)
+In the VHDL: `MEM_QUIET` is set at `CYCTYPE_DIR` for a memory cycle while `CHIP_DISABLE`
+is set. LAD stays tri-stated, flash OE/WE stay inactive, and SYNC follows the ROM's sync
+(`0000` ready, `0101`/`0110` wait, anything else = abort).
 
-Without it, the fitter fails with `GLB O: 37 required array inputs exceed the limit of 36`.
-The F500–F507 block decode (`LPC_ADDRESS(15:4) = F50`) is now registered once, on
-the last address nibble. Each register compare then needs 5 inputs instead of 16.
-It is used one clock later, so the behaviour is identical.
+Xbox 1.0–1.4 behaviour is unchanged (nothing else answers memory cycles there).
 
-### 4. Simulation fix (`COUNT` underflow)
-
-`COUNT` is an integer 0–7. Upstream decremented it below 0 in `ADDRESS` and `SYNC`.
-In hardware that wraps harmlessly, but GHDL aborts with a bound check failure.
-Both decrements are now guarded. No change in hardware.
 
 ### Unchanged from upstream
 
@@ -102,68 +108,24 @@ The port list and pinout are the same, and so are:
 - the LCD registers and backlight PWM;
 - the D0 FET control.
 
-## Testing
+## Testing and hardware
 
-`tb_r3dux.vhd` drives real LPC memory/IO cycles and checks, for every access:
+Scenarios covered and working: 
 
-- which flash chip it reached (main or backup), and at what address;
-- D0 behaviour and LAD contention.
+- normal boot with the dip switches on any bank
+- PrometheOS-Tools (1.6.0's) flashing the backup recovery + main chip
+- Flashbios 3.5 from recovery chip booting and flashing. 
+- With Flasbios 3.5 Flashing a 2MB image will flash and overwrite the main chip, as expected. 
+- Booting to Recovery flash with P+E (wiring harness needed) - see behaviour section. 
 
-With `XBOX_16` set, it also models the Xbox 1.6 onboard LPC ROM on `LFRAME#`.
+## Hardware:
+- Xbox 1.0, 1.1, and 1.6 with Xecuter 3.1 boards (Sick-Git's variant of the R3DUX)
 
-Scenarios covered:
+## Behaviour: 
+- On Xbox 1.0 and 1.1 (possibly 1.2-1.4 as well but I don't have those boards): Booting to Recovery with Power + Eject will appear as a FRAG at first, keep holding the buttons untii you see Recovery 
+- On Xbox 1.6: to boot to recovery, from what I've witnessed, press and hold Eject first and quickly after press and hold Power until you see Recovery menu.
 
-- normal boot with the switches on a 256K bank, and with all switches high
-- PrometheOS flashing the backup (`0x8F … 0x0F`)
-- IO register decode
-- PrometheOS launching recovery (`0x8F` + reboot), with the switches on different banks
-- PrometheOS Tools from recovery with a stale F502 `0x80`
-- FlashBIOS from recovery: with a stale soft bank, on 1MB bank 5678, and with 2MB images
-- patched FlashBIOS (F502 `0x8E`) from recovery and from main
-- software chip disable (`0x2F` + reboot)
-- eject+power at power on, then the first warm reboot after a recovery flash
-- power held at power on (chip disabled), back-to-back cycles, and a reboot that stays on the onboard BIOS
-
-Run:
-
-```sh
-./run_sim.sh            # all 6 modes: {Xbox 1.0-1.5, Xbox 1.6} x {normal, eject+power, power held}
-./run_sim.sh --wave     # also write r3dux_*.ghw for GTKWave
-./run_sim.sh other.vhd  # run the same tests against another r3dux.vhd
-```
-
-Results (2026-12-09):
-
-| Mode | R3DUX v1.5 | Upstream* |
-|---|---|---|
-| Xbox 1.0–1.5, normal | 100 pass | 41 fail |
-| Xbox 1.0–1.5, eject+power | 46 pass | pass |
-| Xbox 1.0–1.5, power held | 2 pass | pass |
-| Xbox 1.6, normal | 159 pass | 47 fail |
-| Xbox 1.6, eject+power | 70 pass | pass |
-| Xbox 1.6, power held | 33 pass | 21 fail |
-| **Total** | **410 / 0 fail** | **301 / 109 fail** |
-
-\*Upstream needs the two `COUNT` decrements guarded before GHDL can run it; nothing else is changed.
-Its failures are all from the sticky backup latch / `0x22FAF` handover (accesses stay on
-the backup chip at the wrong address) and from LAD contention on the Xbox 1.6 while disabled.
-
-## Build
-
-ispLEVER Classic 2.0 (Synplify Pro I-2014.03LC), LC4256V-75T100C.
-Timing report for the current `r3dux.jed`:
-
-- fMAX is 148 MHz (LPC is 33 MHz).
-- LAD output enable is about 20.4 ns after the clock edge. That is inside the 30 ns cycle,
-  but the margin is small: check here first if a board shows unreliable reads.
-- Flash OE/WE and D0 switch about 13.5 ns after the clock edge.
-
-Check that the build outputs belong to the same run. The `.jed` here was built from the
-current source. In the last copy, the `R3DUX.srr`, `R3DUX.edi` and `r3dux.rpt` next to it came
-from an earlier, failed fit of a version without `IO_F50X`.
-`synwork/R3DUX_comp.fdep` records the timestamp of the source each synthesis used.
-
-## Known issues (also in upstream)
+## Known issues 
 
 - `REG_X3_CONTROL_WRITE(3:0)` is driven both by a concurrent latch from `SWITCH_BANK`
   and by the clocked IO write. Synplify reports a combinational loop, and F501 read-back
@@ -178,4 +140,6 @@ from an earlier, failed fit of a version without `IO_F50X`.
 
 - **Backup ID spoof removed:** if any X3-era tool (X3CL, the X3 BIOS) refuses to flash the
   backup unless it reads ID `1C 92`, it will now see the real chip's ID instead.
-- **Hardware testing:** _fill in boards/revisions and BIOSes tested._
+
+Shouout to Kekule and others who worked on creating R3DUX.
+Team Resurgent / EqUiNoX for PrometheOS, as well as resolving the banking issues pre Prom1.6.0 and for assisting me along the way. 
